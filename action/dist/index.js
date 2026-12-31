@@ -5979,8 +5979,20 @@ var require_client_h1 = __commonJS({
       finish() {
         assert2(currentParser === null);
         assert2(this.ptr != null);
-        assert2(!this.paused);
         const { llhttp } = this;
+        if (this.paused) {
+          let data;
+          do {
+            llhttp.llhttp_resume(this.ptr);
+            this.paused = false;
+            data = this.socket.read() || EMPTY_BUF;
+            this.execute(data);
+          } while (this.paused && data.length > 0);
+          if (this.paused) {
+            llhttp.llhttp_resume(this.ptr);
+            this.paused = false;
+          }
+        }
         let ret;
         try {
           currentParser = this;
@@ -7523,8 +7535,12 @@ var require_redirect_handler = __commonJS({
         }
         const { origin, pathname, search } = util.parseURL(new URL(this.location, this.opts.origin && new URL(this.opts.path, this.opts.origin)));
         const path = search ? `${pathname}${search}` : pathname;
-        this.opts.headers = cleanRequestHeaders(this.opts.headers, statusCode === 303, this.opts.origin !== origin);
+        const crossOrigin = !this.opts.origin || new URL(this.opts.origin).origin !== origin;
+        this.opts.headers = cleanRequestHeaders(this.opts.headers, statusCode === 303, crossOrigin);
         this.opts.path = path;
+        if (crossOrigin && this.opts.servername != null) {
+          this.opts.servername = null;
+        }
         this.opts.origin = origin;
         this.opts.maxRedirections = 0;
         this.opts.query = null;
@@ -8799,7 +8815,7 @@ var require_proxy_agent = __commonJS({
         this[kInterceptors] = opts.interceptors?.ProxyAgent && Array.isArray(opts.interceptors.ProxyAgent) ? opts.interceptors.ProxyAgent : [];
         this[kRequestTls] = opts.requestTls;
         this[kProxyTls] = opts.proxyTls;
-        this[kProxyHeaders] = opts.headers || {};
+        this[kProxyHeaders] = { ...opts.headers };
         this[kTunnelProxy] = proxyTunnel;
         if (opts.auth && opts.token) {
           throw new InvalidArgumentError("opts.auth cannot be used in combination with opts.token");
@@ -8954,16 +8970,22 @@ var require_env_http_proxy_agent = __commonJS({
           });
         }
         const { httpProxy, httpsProxy, noProxy, ...agentOpts } = opts;
-        this[kNoProxyAgent] = new Agent(agentOpts);
+        const { connect, tls, requestTls } = agentOpts;
+        const connectOpts = typeof connect === "function" ? void 0 : connect;
+        const tlsOpts = typeof tls === "object" ? tls : void 0;
+        this[kNoProxyAgent] = new Agent(
+          requestTls && typeof connect !== "function" ? { ...agentOpts, connect: { ...requestTls, ...connect } } : agentOpts
+        );
+        const proxyOpts = connectOpts || tlsOpts ? { ...agentOpts, requestTls: { ...tlsOpts, ...requestTls, ...connectOpts } } : agentOpts;
         const HTTP_PROXY = httpProxy ?? process.env.http_proxy ?? process.env.HTTP_PROXY;
         if (HTTP_PROXY) {
-          this[kHttpProxyAgent] = new ProxyAgent2({ ...agentOpts, uri: HTTP_PROXY });
+          this[kHttpProxyAgent] = new ProxyAgent2({ ...proxyOpts, uri: HTTP_PROXY });
         } else {
           this[kHttpProxyAgent] = this[kNoProxyAgent];
         }
         const HTTPS_PROXY = httpsProxy ?? process.env.https_proxy ?? process.env.HTTPS_PROXY;
         if (HTTPS_PROXY) {
-          this[kHttpsProxyAgent] = new ProxyAgent2({ ...agentOpts, uri: HTTPS_PROXY });
+          this[kHttpsProxyAgent] = new ProxyAgent2({ ...proxyOpts, uri: HTTPS_PROXY });
         } else {
           this[kHttpsProxyAgent] = this[kHttpProxyAgent];
         }
@@ -10091,6 +10113,7 @@ var require_api_stream = __commonJS({
         this.body = body;
         this.onInfo = onInfo || null;
         this.throwOnError = throwOnError || false;
+        this.responseStarted = false;
         if (util.isStream(body)) {
           body.on("error", (err) => {
             this.onError(err);
@@ -10148,11 +10171,14 @@ var require_api_stream = __commonJS({
               util.destroy(res2, err);
             }
             this.callback = null;
-            this.runInAsyncScope(callback2, null, err || null, { opaque: opaque2, trailers });
+            if (callback2) {
+              this.runInAsyncScope(callback2, null, err || null, { opaque: opaque2, trailers });
+            }
             if (err) {
               abort();
             }
           });
+          this.responseStarted = true;
         }
         res.on("drain", resume);
         this.res = res;
@@ -10179,7 +10205,7 @@ var require_api_stream = __commonJS({
         if (res) {
           this.res = null;
           util.destroy(res, err);
-        } else if (callback) {
+        } else if (callback && !this.responseStarted) {
           this.callback = null;
           queueMicrotask(() => {
             this.runInAsyncScope(callback, null, err, { opaque });
@@ -11433,6 +11459,7 @@ var require_global2 = __commonJS({
     var globalDispatcher = /* @__PURE__ */ Symbol.for("undici.globalDispatcher.1");
     var { InvalidArgumentError } = require_errors();
     var Agent = require_agent();
+    var fallbackDispatcher;
     if (getGlobalDispatcher() === void 0) {
       setGlobalDispatcher(new Agent());
     }
@@ -11440,15 +11467,23 @@ var require_global2 = __commonJS({
       if (!agent || typeof agent.dispatch !== "function") {
         throw new InvalidArgumentError("Argument agent must implement Agent");
       }
-      Object.defineProperty(globalThis, globalDispatcher, {
-        value: agent,
-        writable: true,
-        enumerable: false,
-        configurable: false
-      });
+      try {
+        Object.defineProperty(globalThis, globalDispatcher, {
+          value: agent,
+          writable: true,
+          enumerable: false,
+          configurable: false
+        });
+      } catch (err) {
+        if (err instanceof TypeError) {
+          fallbackDispatcher = agent;
+          return;
+        }
+        throw err;
+      }
     }
     function getGlobalDispatcher() {
-      return globalThis[globalDispatcher];
+      return globalThis[globalDispatcher] ?? fallbackDispatcher;
     }
     module.exports = {
       setGlobalDispatcher,
@@ -16919,7 +16954,7 @@ var require_util7 = __commonJS({
     "use strict";
     var { kReadyState, kController, kResponse, kBinaryType, kWebSocketURL } = require_symbols5();
     var { states, opcodes } = require_constants5();
-    var { ErrorEvent, createFastMessageEvent } = require_events();
+    var { ErrorEvent, CloseEvent, createFastMessageEvent } = require_events();
     var { isUtf8 } = __require("buffer");
     var { collectASequenceOfCodePointsFast, removeHTTPWhitespace } = require_data_url();
     function isConnecting(ws) {
@@ -17011,10 +17046,20 @@ var require_util7 = __commonJS({
       if (response?.socket && !response.socket.destroyed) {
         response.socket.destroy();
       }
+      const wasConnecting = isConnecting(ws);
+      if (wasConnecting) {
+        ws[kReadyState] = states.CLOSED;
+      }
       if (reason) {
         fireEvent("error", ws, (type, init) => new ErrorEvent(type, init), {
           error: new Error(reason),
           message: reason
+        });
+      }
+      if (wasConnecting) {
+        fireEvent("close", ws, (type, init) => new CloseEvent(type, init), {
+          wasClean: false,
+          code: 1006
         });
       }
     }
@@ -17175,7 +17220,7 @@ var require_connection = __commonJS({
       kReceivedClose,
       kResponse
     } = require_symbols5();
-    var { fireEvent, failWebsocketConnection, isClosing, isClosed, isEstablished, parseExtensions } = require_util7();
+    var { fireEvent, failWebsocketConnection, isConnecting, isClosing, isClosed, isEstablished, parseExtensions } = require_util7();
     var { channels } = require_diagnostics();
     var { CloseEvent } = require_events();
     var { makeRequest } = require_request2();
@@ -17219,7 +17264,9 @@ var require_connection = __commonJS({
         dispatcher: options.dispatcher,
         processResponse(response) {
           if (response.type === "error" || response.status !== 101) {
-            failWebsocketConnection(ws, "Received network error or non-101 status code.");
+            if (isConnecting(ws)) {
+              failWebsocketConnection(ws, "Received network error or non-101 status code.");
+            }
             return;
           }
           if (protocols.length !== 0 && !response.headersList.get("Sec-WebSocket-Protocol")) {
@@ -28668,7 +28715,9 @@ function expand(template, context) {
         }
         expression.split(/,/g).forEach(function(variable) {
           var tmp = /([^:\*]*)(?::(\d+)|(\*))?/.exec(variable);
-          values.push(getValues(context, operator, tmp[1], tmp[2] || tmp[3]));
+          values.push(
+            ...getValues(context, operator, tmp[1], tmp[2] || tmp[3])
+          );
         });
         if (operator && operator !== "+") {
           var separator = ",";
@@ -28963,7 +29012,17 @@ var customFormat = /^-?\d+n$/;
 var bigIntsStringify = /([\[:])?"(-?\d+)n"($|\s*[,\}\]])/g;
 var noiseStringify = /([\[:])?("-?\d+n+)n("$|"\s*[,\}\]])/g;
 var isUnstringifiable = (val) => val === void 0 || typeof val === "function" || typeof val === "symbol";
-var isRawJSON = (val) => val !== null && typeof val === "object" && val.constructor && val.constructor.name === "RawJSON";
+var isRawJSON = (val) => typeof JSON.isRawJSON === "function" && JSON.isRawJSON(val);
+var decodeMarkedString = (value) => {
+  if (typeof value !== "string") return value;
+  if (customFormat.test(value)) return BigInt(value.slice(0, -1));
+  if (noiseValue.test(value)) return value.slice(0, -1);
+  return value;
+};
+var applyUserReviver = (reviver, thisArg, key, value, context) => {
+  if (typeof reviver !== "function") return value;
+  return reviver.call(thisArg, key, value, context);
+};
 var stringifyIteratively = (rootValue, replacer, spaceParam) => {
   let space = "";
   if (typeof spaceParam === "number") {
@@ -28973,19 +29032,12 @@ var stringifyIteratively = (rootValue, replacer, spaceParam) => {
   }
   const isFunctionReplacer = typeof replacer === "function";
   const propertyList = Array.isArray(replacer) ? new Set(replacer.map(String)) : null;
+  const supportsRawJSON = "rawJSON" in JSON;
   const prepareVal = (parent, key, val) => {
     const isObject2 = val !== null && typeof val === "object";
     const hasToJSON = isObject2 && typeof val.toJSON === "function";
     if (hasToJSON) {
       val = val.toJSON(key);
-    }
-    const isNoise = typeof val === "string" && noiseValue.test(val);
-    if (isNoise) return val + "n";
-    const isBigInt = typeof val === "bigint";
-    if (isBigInt) {
-      const supportsRawJSON = "rawJSON" in JSON;
-      if (supportsRawJSON) return JSON.rawJSON(val.toString());
-      return val.toString() + "n";
     }
     if (isFunctionReplacer) {
       val = replacer.call(parent, key, val);
@@ -28996,6 +29048,13 @@ var stringifyIteratively = (rootValue, replacer, spaceParam) => {
       if (isPrimitiveWrapper) {
         val = val.valueOf();
       }
+    }
+    if (!supportsRawJSON && typeof val === "string" && noiseValue.test(val)) {
+      return val + "n";
+    }
+    if (typeof val === "bigint") {
+      if (supportsRawJSON) return JSON.rawJSON(val.toString());
+      return val.toString() + "n";
     }
     return val;
   };
@@ -29008,19 +29067,22 @@ var stringifyIteratively = (rootValue, replacer, spaceParam) => {
   if (isRootPrimitive || isRootNativeRawJSON) {
     return originalStringify(rootProcessed);
   }
-  const chunks = [];
-  let level = 0;
-  const stack = [
-    {
-      parent: { "": rootProcessed },
-      key: "",
-      val: rootProcessed,
-      isArray: Array.isArray(rootProcessed),
-      keys: Array.isArray(rootProcessed) ? null : Object.keys(rootProcessed),
+  const createStackNode = (parent, key, val) => {
+    const isArray = Array.isArray(val);
+    return {
+      parent,
+      key,
+      val,
+      isArray,
+      length: isArray ? val.length : 0,
+      keys: isArray ? null : Object.keys(val),
       index: 0,
       first: true
-    }
-  ];
+    };
+  };
+  const chunks = [];
+  let level = 0;
+  const stack = [createStackNode({ "": rootProcessed }, "", rootProcessed)];
   const visited = new WeakSet([rootProcessed]);
   while (stack.length > 0) {
     const node2 = stack[stack.length - 1];
@@ -29030,7 +29092,7 @@ var stringifyIteratively = (rootValue, replacer, spaceParam) => {
     }
     let isDone = false;
     if (node2.isArray) {
-      if (node2.index < node2.val.length) {
+      if (node2.index < node2.length) {
         if (!node2.first) chunks.push(",");
         if (space) chunks.push("\n" + space.repeat(level));
         const childRaw = node2.val[node2.index];
@@ -29047,15 +29109,7 @@ var stringifyIteratively = (rootValue, replacer, spaceParam) => {
               throw new TypeError("Converting circular structure to JSON");
             }
             visited.add(childVal);
-            stack.push({
-              parent: node2.val,
-              key: String(node2.index),
-              val: childVal,
-              isArray: Array.isArray(childVal),
-              keys: Array.isArray(childVal) ? null : Object.keys(childVal),
-              index: 0,
-              first: true
-            });
+            stack.push(createStackNode(node2.val, String(node2.index), childVal));
             node2.first = false;
             node2.index++;
           } else {
@@ -29088,15 +29142,7 @@ var stringifyIteratively = (rootValue, replacer, spaceParam) => {
             throw new TypeError("Converting circular structure to JSON");
           }
           visited.add(childVal);
-          stack.push({
-            parent: node2.val,
-            key: k,
-            val: childVal,
-            isArray: Array.isArray(childVal),
-            keys: Array.isArray(childVal) ? null : Object.keys(childVal),
-            index: 0,
-            first: true
-          });
+          stack.push(createStackNode(node2.val, k, childVal));
           node2.first = false;
           break;
         } else {
@@ -29119,44 +29165,55 @@ var stringifyIteratively = (rootValue, replacer, spaceParam) => {
   }
   return chunks.join("");
 };
+var createStringifyReplacer = (replacer, mapBigInt, markNoise) => {
+  const isFunctionReplacer = typeof replacer === "function";
+  const propertyList = Array.isArray(replacer) ? new Set(replacer.map(String)) : null;
+  let isTopLevel = true;
+  return function(key, val) {
+    const isPlainHolderObject = typeof this === "object" && this !== null && !Array.isArray(this);
+    const isFilteredKey = !isTopLevel && propertyList !== null && isPlainHolderObject && !propertyList.has(String(key));
+    isTopLevel = false;
+    if (isFilteredKey) return void 0;
+    if (isFunctionReplacer) {
+      val = replacer.call(this, key, val);
+    }
+    if (markNoise && typeof val === "string" && noiseValue.test(val)) {
+      return val + "n";
+    }
+    if (typeof val === "bigint") {
+      return mapBigInt(val);
+    }
+    return val;
+  };
+};
 var JSONStringify = (value, replacer, space) => {
   try {
     const supportsRawJSON = "rawJSON" in JSON;
     if (supportsRawJSON) {
       return originalStringify(
         value,
-        (key, val) => {
-          if (typeof val === "bigint") return JSON.rawJSON(val.toString());
-          const hasFunctionReplacer = typeof replacer === "function";
-          if (hasFunctionReplacer) return replacer(key, val);
-          const isKeyInArrayReplacer = Array.isArray(replacer) && replacer.includes(key);
-          if (isKeyInArrayReplacer) return val;
-          return val;
-        },
+        createStringifyReplacer(
+          replacer,
+          (val) => JSON.rawJSON(val.toString()),
+          false
+        ),
         space
       );
     }
-    if (!value) return originalStringify(value, replacer, space);
+    if (!value && typeof value !== "bigint") {
+      return originalStringify(value, replacer, space);
+    }
     const convertedToCustomJSON = originalStringify(
       value,
-      (key, val) => {
-        const isNoise = typeof val === "string" && noiseValue.test(val);
-        if (isNoise) return val.toString() + "n";
-        if (typeof val === "bigint") return val.toString() + "n";
-        const hasFunctionReplacer = typeof replacer === "function";
-        if (hasFunctionReplacer) return replacer(key, val);
-        const isKeyInArrayReplacer = Array.isArray(replacer) && replacer.includes(key);
-        if (isKeyInArrayReplacer) return val;
-        return val;
-      },
+      createStringifyReplacer(replacer, (val) => val.toString() + "n", true),
       space
     );
+    if (convertedToCustomJSON === void 0) return void 0;
     const processedJSON = convertedToCustomJSON.replace(
       bigIntsStringify,
       "$1$2$3"
     );
-    const denoisedJSON = processedJSON.replace(noiseStringify, "$1$2$3");
-    return denoisedJSON;
+    return processedJSON.replace(noiseStringify, "$1$2$3");
   } catch (error63) {
     if (error63 instanceof RangeError) {
       const convertedJSON = stringifyIteratively(value, replacer, space);
@@ -29187,32 +29244,33 @@ var isContextSourceSupported = () => {
     return false;
   }
 };
-var convertMarkedBigIntsReviver = (key, value, context, userReviver) => {
-  const isCustomFormatBigInt = typeof value === "string" && customFormat.test(value);
-  if (isCustomFormatBigInt) return BigInt(value.slice(0, -1));
-  const isNoiseValue = typeof value === "string" && noiseValue.test(value);
-  if (isNoiseValue) return value.slice(0, -1);
-  const hasUserReviver = typeof userReviver === "function";
-  if (!hasUserReviver) return value;
-  return userReviver(key, value, context);
+var convertMarkedBigIntsReviver = function(key, value, context, userReviver) {
+  value = decodeMarkedString(value);
+  return applyUserReviver(userReviver, this, key, value, context);
 };
 var JSONParseV2 = (text, reviver) => {
-  return JSON.parse(text, (key, value, context) => {
+  return JSON.parse(text, function(key, value, context) {
     const isNumber = typeof value === "number";
-    const isOutOfBounds = value > Number.MAX_SAFE_INTEGER || value < Number.MIN_SAFE_INTEGER;
-    const isBigNumber = isNumber && isOutOfBounds;
-    const isInt = context && intRegex.test(context.source);
-    const isBigInt = isBigNumber && isInt;
-    if (isBigInt) return BigInt(context.source);
-    const hasCustomReviver = typeof reviver === "function";
-    if (!hasCustomReviver) return value;
-    return reviver(key, value, context);
+    const isBigNumber = isNumber && (value > Number.MAX_SAFE_INTEGER || value < Number.MIN_SAFE_INTEGER);
+    const hasSource = context !== void 0 && typeof context.source === "string";
+    const isIntSource = hasSource && intRegex.test(context.source);
+    const isBigInt = isBigNumber && isIntSource;
+    if (isBigInt) value = BigInt(context.source);
+    return applyUserReviver(reviver, this, key, value, context);
   });
 };
 var MAX_INT = Number.MAX_SAFE_INTEGER.toString();
 var MAX_DIGITS = MAX_INT.length;
 var stringsOrLargeNumbers = /"(?:[^"\\]|\\.)*"|-?(0|[1-9][0-9]*)(\.[0-9]+)?([eE][+-]?[0-9]+)?/g;
 var noiseValueWithQuotes = /^"-?\d+n+"$/;
+var jsonWhitespace = /* @__PURE__ */ new Set([" ", "	", "\r", "\n"]);
+var isFollowedByColon = (text, startIndex) => {
+  let index = startIndex;
+  while (jsonWhitespace.has(text[index])) {
+    index++;
+  }
+  return text[index] === ":";
+};
 var applyReviverIteratively = (parsed, userReviver) => {
   const rootHolder = { "": parsed };
   const stack = [{ parent: rootHolder, key: "", visited: false }];
@@ -29230,25 +29288,18 @@ var applyReviverIteratively = (parsed, userReviver) => {
       }
     } else {
       const { parent, key } = node2;
-      let value = parent[key];
-      if (typeof value === "string") {
-        const isCustomFormatBigInt = customFormat.test(value);
-        if (isCustomFormatBigInt) {
-          value = BigInt(value.slice(0, -1));
-        } else {
-          const isNoise = noiseValue.test(value);
-          if (isNoise) value = value.slice(0, -1);
-        }
-      }
-      const hasUserReviver = typeof userReviver === "function";
-      if (hasUserReviver) {
-        value = userReviver.call(parent, key, value);
-      }
+      let value = decodeMarkedString(parent[key]);
+      value = applyUserReviver(userReviver, parent, key, value);
       const isDeleted = value === void 0;
       if (isDeleted) {
-        delete parent[key];
+        Reflect.deleteProperty(parent, key);
       } else {
-        parent[key] = value;
+        Reflect.defineProperty(parent, key, {
+          value,
+          writable: true,
+          enumerable: true,
+          configurable: true
+        });
       }
       stack.pop();
     }
@@ -29258,10 +29309,15 @@ var applyReviverIteratively = (parsed, userReviver) => {
 var serializeBigInts = (text) => {
   return text.replace(
     stringsOrLargeNumbers,
-    (match, digits, fractional, exponential) => {
+    (match, digits, fractional, exponential, offset) => {
       const isString = match[0] === '"';
       const isNoise = isString && noiseValueWithQuotes.test(match);
-      if (isNoise) return match.substring(0, match.length - 1) + 'n"';
+      if (isNoise) {
+        const afterMatch = offset + match.length;
+        const isPropertyName = isFollowedByColon(text, afterMatch);
+        if (isPropertyName) return match;
+        return match.slice(0, -1) + 'n"';
+      }
       const hasFractionalOrExponential = fractional || exponential;
       const isLessThanMaxSafeInt = digits && (digits.length < MAX_DIGITS || digits.length === MAX_DIGITS && digits <= MAX_INT);
       const isStandardValue = isString || hasFractionalOrExponential || isLessThanMaxSafeInt;
@@ -29270,17 +29326,37 @@ var serializeBigInts = (text) => {
     }
   );
 };
+var createGuardedReviver = (reviver, onError) => {
+  if (typeof reviver !== "function") return reviver;
+  return function(...args) {
+    try {
+      return Reflect.apply(reviver, this, args);
+    } catch (error63) {
+      onError();
+      throw error63;
+    }
+  };
+};
 var JSONParse = (text, reviver) => {
-  if (!text) return originalParse(text, reviver);
+  if (typeof text !== "string" || !text) return originalParse(text, reviver);
+  let reviverFailed = false;
+  const guardedReviver = createGuardedReviver(reviver, () => {
+    reviverFailed = true;
+  });
   try {
-    if (isContextSourceSupported()) return JSONParseV2(text, reviver);
+    if (isContextSourceSupported()) return JSONParseV2(text, guardedReviver);
     const serializedData = serializeBigInts(text);
-    return originalParse(
-      serializedData,
-      (key, value, context) => convertMarkedBigIntsReviver(key, value, context, reviver)
-    );
+    return originalParse(serializedData, function(key, value, context) {
+      return convertMarkedBigIntsReviver.call(
+        this,
+        key,
+        value,
+        context,
+        guardedReviver
+      );
+    });
   } catch (error63) {
-    if (error63 instanceof RangeError) {
+    if (error63 instanceof RangeError && !reviverFailed) {
       const serializedData = serializeBigInts(text);
       const parsed = originalParse(serializedData);
       return applyReviverIteratively(parsed, reviver);
@@ -29329,7 +29405,7 @@ var RequestError = class extends Error {
 };
 
 // node_modules/@octokit/request/dist-bundle/index.js
-var VERSION2 = "10.0.16";
+var VERSION2 = "10.0.19";
 var defaults_default = {
   headers: {
     "user-agent": `octokit-request.js/${VERSION2} ${getUserAgent()}`
@@ -29396,10 +29472,7 @@ async function fetchWrapper(requestOptions) {
   }
   const status = fetchResponse.status;
   const url2 = fetchResponse.url;
-  const responseHeaders = {};
-  for (const [key, value] of fetchResponse.headers) {
-    responseHeaders[key] = value;
-  }
+  const responseHeaders = Object.fromEntries(fetchResponse.headers);
   const octokitResponse = {
     url: url2,
     status,
@@ -29469,7 +29542,7 @@ async function getResponseData(response) {
   }
 }
 function isJSONResponse(mimetype) {
-  return mimetype.type === "application/json" || mimetype.type === "application/scim+json";
+  return mimetype.type === "application/json" || mimetype.type === "application/graphql-response+json" || mimetype.type === "application/scim+json";
 }
 function toErrorMessage(data) {
   if (typeof data === "string") {
@@ -29481,9 +29554,9 @@ function toErrorMessage(data) {
   if (typeof data === "object" && data !== null && "message" in data) {
     const objectData = data;
     const suffix = "documentation_url" in objectData ? ` - ${objectData.documentation_url}` : "";
-    return Array.isArray(objectData.errors) ? `${objectData.message}: ${objectData.errors.map((v) => JSON.stringify(v)).join(", ")}${suffix}` : `${objectData.message}${suffix}`;
+    return Array.isArray(objectData.errors) ? `${objectData.message}: ${objectData.errors.map((v) => JSONStringify(v)).join(", ")}${suffix}` : `${objectData.message}${suffix}`;
   }
-  return `Unknown error: ${JSON.stringify(data)}`;
+  return `Unknown error: ${JSONStringify(data)}`;
 }
 function withDefaults2(oldEndpoint, newDefaults) {
   const endpoint2 = oldEndpoint.defaults(newDefaults);
@@ -50467,8 +50540,25 @@ function classify(finding, changes, config2) {
   return result("ignored", "no reply, reaction, resolution or nearby change");
 }
 
+// node_modules/diff/libesm/util/yield.js
+var enqueueTaskCalls = 0;
+var lastSetTimeoutTime = 0;
+function enqueueTask(callback) {
+  if (++enqueueTaskCalls % 10 == 0 && Date.now() - lastSetTimeoutTime >= 50) {
+    lastSetTimeoutTime = Date.now();
+    setTimeout(callback, 0);
+    return;
+  }
+  const { port1, port2 } = new MessageChannel();
+  port1.onmessage = () => {
+    port1.close();
+    callback();
+  };
+  port2.postMessage(void 0);
+}
+
 // node_modules/diff/libesm/diff/base.js
-var Diff = class {
+var Diff = class _Diff {
   diff(oldStr, newStr, options = {}) {
     let callback;
     if (typeof options === "function") {
@@ -50485,46 +50575,78 @@ var Diff = class {
   }
   diffWithOptionsObj(oldTokens, newTokens, options, callback) {
     var _a3;
-    const done = (value) => {
+    const done = (lastComponent) => {
+      let components = [];
+      for (let component = lastComponent; component; ) {
+        const previous = component.previousComponent;
+        delete component.previousComponent;
+        components.push(component);
+        component = previous;
+      }
+      components.reverse();
+      if (plan) {
+        components = this.expandDiscarded(components, plan, options);
+      }
+      let value = this.buildValues(components, newTokens, oldTokens);
       value = this.postProcess(value, options);
       if (callback) {
-        setTimeout(function() {
+        enqueueTask(function() {
           callback(value);
-        }, 0);
+        });
         return void 0;
       } else {
         return value;
       }
     };
-    const newLen = newTokens.length, oldLen = oldTokens.length;
     let editLength = 1;
-    let maxEditLength = newLen + oldLen;
+    let maxEditLength = oldTokens.length + newTokens.length;
     if (options.maxEditLength != null) {
       maxEditLength = Math.min(maxEditLength, options.maxEditLength);
     }
     const maxExecutionTime = (_a3 = options.timeout) !== null && _a3 !== void 0 ? _a3 : Infinity;
     const abortAfterTimestamp = Date.now() + maxExecutionTime;
-    const bestPath = [{ oldPos: -1, lastComponent: void 0 }];
-    let newPos = this.extractCommon(bestPath[0], newTokens, oldTokens, 0, options);
-    if (bestPath[0].oldPos + 1 >= oldLen && newPos + 1 >= newLen) {
-      return done(this.buildValues(bestPath[0].lastComponent, newTokens, oldTokens));
+    const oldNormalizedAll = oldTokens.map((token) => this.normalizeToken(token, options)), newNormalizedAll = newTokens.map((token) => this.normalizeToken(token, options));
+    const plan = this.buildDiscardPlan(oldTokens, newTokens, oldNormalizedAll, newNormalizedAll, options);
+    const oldNormalized = plan ? plan.discard.oldSkNorm : oldNormalizedAll;
+    const newNormalized = plan ? plan.discard.newSkNorm : newNormalizedAll;
+    const newLen = newNormalized.length, oldLen = oldNormalized.length;
+    if (plan) {
+      maxEditLength -= plan.discard.discardedOld + plan.discard.discardedNew;
     }
+    if (maxEditLength < 0) {
+      if (callback) {
+        enqueueTask(function() {
+          callback(void 0);
+        });
+      }
+      return void 0;
+    }
+    const initialPath = { oldPos: -1, lastComponent: void 0 };
+    let newPos = this.extractCommon(initialPath, newNormalized, oldNormalized, 0, options);
+    if (initialPath.oldPos + 1 >= oldLen && newPos + 1 >= newLen) {
+      return done(initialPath.lastComponent);
+    }
+    const offset = newLen + 1;
+    const bestPath = new Array(oldLen + newLen + 3);
+    bestPath[offset] = initialPath;
     let minDiagonalToConsider = -Infinity, maxDiagonalToConsider = Infinity;
+    if (initialPath.oldPos + 1 >= oldLen) {
+      maxDiagonalToConsider = -1;
+    }
+    if (newPos + 1 >= newLen) {
+      minDiagonalToConsider = 1;
+    }
     const execEditLength = () => {
-      for (let diagonalPath = Math.max(minDiagonalToConsider, -editLength); diagonalPath <= Math.min(maxDiagonalToConsider, editLength); diagonalPath += 2) {
+      for (let k = Math.max(minDiagonalToConsider, -editLength); k <= Math.min(maxDiagonalToConsider, editLength); k += 2) {
         let basePath;
-        const removePath = bestPath[diagonalPath - 1], addPath = bestPath[diagonalPath + 1];
+        const removePath = bestPath[offset + k - 1], addPath = bestPath[offset + k + 1];
         if (removePath) {
-          bestPath[diagonalPath - 1] = void 0;
+          bestPath[offset + k - 1] = void 0;
         }
-        let canAdd = false;
-        if (addPath) {
-          const addPathNewPos = addPath.oldPos - diagonalPath;
-          canAdd = addPath && 0 <= addPathNewPos && addPathNewPos < newLen;
-        }
+        const canAdd = addPath && addPath.oldPos - k < newLen;
         const canRemove = removePath && removePath.oldPos + 1 < oldLen;
         if (!canAdd && !canRemove) {
-          bestPath[diagonalPath] = void 0;
+          bestPath[offset + k] = void 0;
           continue;
         }
         if (!canRemove || canAdd && removePath.oldPos < addPath.oldPos) {
@@ -50532,16 +50654,16 @@ var Diff = class {
         } else {
           basePath = this.addToPath(removePath, false, true, 1, options);
         }
-        newPos = this.extractCommon(basePath, newTokens, oldTokens, diagonalPath, options);
+        newPos = this.extractCommon(basePath, newNormalized, oldNormalized, k, options);
         if (basePath.oldPos + 1 >= oldLen && newPos + 1 >= newLen) {
-          return done(this.buildValues(basePath.lastComponent, newTokens, oldTokens)) || true;
+          return done(basePath.lastComponent) || true;
         } else {
-          bestPath[diagonalPath] = basePath;
+          bestPath[offset + k] = basePath;
           if (basePath.oldPos + 1 >= oldLen) {
-            maxDiagonalToConsider = Math.min(maxDiagonalToConsider, diagonalPath - 1);
+            maxDiagonalToConsider = Math.min(maxDiagonalToConsider, k - 1);
           }
           if (newPos + 1 >= newLen) {
-            minDiagonalToConsider = Math.max(minDiagonalToConsider, diagonalPath + 1);
+            minDiagonalToConsider = Math.max(minDiagonalToConsider, k + 1);
           }
         }
       }
@@ -50549,14 +50671,14 @@ var Diff = class {
     };
     if (callback) {
       (function exec() {
-        setTimeout(function() {
+        enqueueTask(function() {
           if (editLength > maxEditLength || Date.now() > abortAfterTimestamp) {
             return callback(void 0);
           }
           if (!execEditLength()) {
             exec();
           }
-        }, 0);
+        });
       })();
     } else {
       while (editLength <= maxEditLength && Date.now() <= abortAfterTimestamp) {
@@ -50581,9 +50703,9 @@ var Diff = class {
       };
     }
   }
-  extractCommon(basePath, newTokens, oldTokens, diagonalPath, options) {
+  extractCommon(basePath, newTokens, oldTokens, k, options) {
     const newLen = newTokens.length, oldLen = oldTokens.length;
-    let oldPos = basePath.oldPos, newPos = oldPos - diagonalPath, commonCount = 0;
+    let oldPos = basePath.oldPos, newPos = oldPos - k, commonCount = 0;
     while (newPos + 1 < newLen && oldPos + 1 < oldLen && this.equals(oldTokens[oldPos + 1], newTokens[newPos + 1], options)) {
       newPos++;
       oldPos++;
@@ -50598,12 +50720,135 @@ var Diff = class {
     basePath.oldPos = oldPos;
     return newPos;
   }
+  // Receives tokens that have already been through normalizeToken().
   equals(left, right, options) {
     if (options.comparator) {
       return options.comparator(left, right);
     } else {
-      return left === right || !!options.ignoreCase && left.toLowerCase() === right.toLowerCase();
+      return left === right;
     }
+  }
+  // Maps a token to the form it should be compared in (e.g. lowercased). Called once per token up
+  // front, rather than on every call to equals(), which the diff loop makes many times per token.
+  // Subclasses that override this should build on super.normalizeToken() so that ignoreCase keeps
+  // working.
+  normalizeToken(token, options) {
+    if (options.ignoreCase && typeof token === "string") {
+      return token.toLowerCase();
+    }
+    return token;
+  }
+  /**
+   * Builds a DiscardPlan by first cutting the maximal common prefix, then collecting the distinct
+   * (normalized) token values on both sides of the rump and dropping every token whose value
+   * does not occur on the other side, unless a custom comparator was passed or equals was
+   * overridden. NaN is a special case that is dropped.
+   *
+   * (Note that our default equals() method just uses `===`, which is ALMOST an equivalence
+   * relation except when one operand is NaN, in which case it always returns false, and is also
+   * identical to the notion of equality used by `Set`s for all values except NaN. Thus under our
+   * default notion of token equality, NaN tokens are never equal to anything, including other NaN
+   * tokens, so ALWAYS represent insertions or deletions. Really this is a fairly silly special
+   * case that is unlikely to come up, but we handle it just in case somebody calls diffArrays with
+   * an array with NaN in it.)
+   *
+   * Returns undefined - and leaves the caller running the plain, unoptimised algorithm - if a
+   * custom `comparator` was passed or `equals` is overridden by a subclass, since then we can't
+   * collect each side's items in a Set to determine which items are unique to one side (as the
+   * set's notion of equality may differ from the comparator's).
+   */
+  buildDiscardPlan(oldTokens, newTokens, oldNormalized, newNormalized, options) {
+    if (options.comparator) {
+      return void 0;
+    }
+    if (this.equals !== _Diff.prototype.equals) {
+      return void 0;
+    }
+    const minLen = Math.min(oldNormalized.length, newNormalized.length);
+    let prefixLen = 0;
+    while (prefixLen < minLen && oldNormalized[prefixLen] === newNormalized[prefixLen]) {
+      prefixLen++;
+    }
+    const oldValues = /* @__PURE__ */ new Set();
+    for (let i = prefixLen; i < oldNormalized.length; i++) {
+      oldValues.add(oldNormalized[i]);
+    }
+    const newValues = /* @__PURE__ */ new Set();
+    for (let i = prefixLen; i < newNormalized.length; i++) {
+      newValues.add(newNormalized[i]);
+    }
+    function buildSkeleton(norm, otherValues) {
+      const skNorm = [];
+      const skToOrig = [];
+      for (let i = prefixLen; i < norm.length; i++) {
+        if (!Number.isNaN(norm[i]) && otherValues.has(norm[i])) {
+          skNorm.push(norm[i]);
+          skToOrig.push(i);
+        }
+      }
+      return { skNorm, skToOrig };
+    }
+    const oldS = buildSkeleton(oldNormalized, newValues);
+    const newS = buildSkeleton(newNormalized, oldValues);
+    return {
+      prefixLen,
+      discard: {
+        oldSkNorm: oldS.skNorm,
+        newSkNorm: newS.skNorm,
+        oldSkToOrig: oldS.skToOrig,
+        newSkToOrig: newS.skToOrig,
+        discardedOld: oldNormalized.length - prefixLen - oldS.skNorm.length,
+        discardedNew: newNormalized.length - prefixLen - newS.skNorm.length
+      }
+    };
+  }
+  /**
+   * Reinstates both the common prefix and unique-to-one-side tokens dropped by buildDiscardPlan
+   * into the main loop's output. Both `components` and the return value are in output order.
+   */
+  expandDiscarded(components, plan, options) {
+    const { prefixLen, discard } = plan;
+    const endOld = prefixLen + discard.discardedOld + discard.oldSkNorm.length;
+    const endNew = prefixLen + discard.discardedNew + discard.newSkNorm.length;
+    const out = [];
+    function emit(count, added, removed) {
+      if (options.oneChangePerToken) {
+        for (let i = 0; i < count; i++) {
+          out.push({ added, removed, count: 1 });
+        }
+      } else if (count) {
+        out.push({ added, removed, count });
+      }
+    }
+    emit(prefixLen, false, false);
+    let skOld = 0, skNew = 0;
+    let oldGapStart = prefixLen, newGapStart = prefixLen;
+    for (const component of components) {
+      if (component.added) {
+        skNew += component.count;
+      } else if (component.removed) {
+        skOld += component.count;
+      } else {
+        let equalCount = 0;
+        for (let i = 0; i < component.count; i++) {
+          const oldGapEnd = discard.oldSkToOrig[skOld++];
+          const newGapEnd = discard.newSkToOrig[skNew++];
+          if (oldGapEnd !== oldGapStart || newGapEnd !== newGapStart) {
+            emit(equalCount, false, false);
+            equalCount = 0;
+            emit(oldGapEnd - oldGapStart, false, true);
+            emit(newGapEnd - newGapStart, true, false);
+          }
+          equalCount++;
+          oldGapStart = oldGapEnd + 1;
+          newGapStart = newGapEnd + 1;
+        }
+        emit(equalCount, false, false);
+      }
+    }
+    emit(endOld - oldGapStart, false, true);
+    emit(endNew - newGapStart, true, false);
+    return out;
   }
   removeEmpty(array2) {
     const ret = [];
@@ -50631,16 +50876,7 @@ var Diff = class {
   get useLongestToken() {
     return false;
   }
-  buildValues(lastComponent, newTokens, oldTokens) {
-    const components = [];
-    let nextComponent;
-    while (lastComponent) {
-      components.push(lastComponent);
-      nextComponent = lastComponent.previousComponent;
-      delete lastComponent.previousComponent;
-      lastComponent = nextComponent;
-    }
-    components.reverse();
+  buildValues(components, newTokens, oldTokens) {
     const componentLen = components.length;
     let componentPos = 0, newPos = 0, oldPos = 0;
     for (; componentPos < componentLen; componentPos++) {
