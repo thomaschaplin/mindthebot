@@ -1,6 +1,6 @@
 {
   "name": "mindthebot",
-  "version": "1.0.1",
+  "version": "1.0.2",
   "description": "Mind the bot: measure whether AI code review comments on GitHub pull requests actually get acted on.",
   "license": "MIT",
   "author": "Thomas Chaplin",
